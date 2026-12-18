@@ -1,0 +1,44 @@
+# Example overlay adding the reference Option B upgrade watcher alongside the
+# indy-node service in docker-compose.yaml. This is OPTIONAL and NOT started
+# by docker-compose.yaml on its own - Docker-based POOL_UPGRADE works without
+# it (the node just schedules/notifies; see MIGRATION_GUIDE.md "Upgrading").
+# An operator who wants the swap performed automatically runs both files
+# together, e.g.:
+#
+#   docker compose -f docker-compose.yaml -f docker-compose.upgrade-watcher.example.yaml up -d
+#
+# Build the watcher image first:
+#
+#   docker build -f Dockerfile.upgrade-watcher -t indy-node-upgrade-watcher:local .
+#
+# See ai/plans/current/20261124-docker-upgrade-option-b-watcher.md for the
+# design this implements.
+services:
+  indy-node-upgrade-watcher:
+    image: indy-node-upgrade-watcher:local
+    environment:
+      - NETWORK_NAME=sandbox
+      - NODE_NAME=${NODE_NAME}
+      - UPGRADE_ENTRY=indy-node
+      - COMPOSE_PROJECT_DIR=/opt/indy-node
+      - POLL_INTERVAL=10
+      - HEALTH_TIMEOUT=30
+    volumes:
+      # Read-only: the watcher only ever reads the node's upgrade_log, never
+      # writes into the node's own data volume.
+      - indy-data:/var/lib/indy:ro
+      # Read-write: this is the directory containing THIS docker-compose.yaml
+      # - the watcher rewrites its `image:` line directly on the host path,
+      # same file the `indy-node` service itself was started from.
+      - .:/opt/indy-node
+      # Lets the watcher run `docker compose`/`docker inspect` against the
+      # host's Docker daemon - this container, not indy-node's, is the one
+      # that needs docker.sock.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The watcher's own small "already handled this upgrade_id" statefile -
+      # deliberately a separate volume from indy-data.
+      - indy-upgrade-watcher-state:/var/lib/indy-upgrade-watcher
+    restart: unless-stopped
+
+volumes:
+  indy-upgrade-watcher-state:

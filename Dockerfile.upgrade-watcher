@@ -1,0 +1,13 @@
+# Reference image for the Option B Docker-upgrade watcher
+# (scripts/docker_upgrade_watcher.py). Operator-owned: this is not something
+# indy-node's own compose file or image depends on - see
+# ai/plans/current/20261124-docker-upgrade-option-b-watcher.md.
+FROM docker:27-cli
+
+RUN apk add --no-cache bash python3 gawk docker-cli-compose
+
+COPY scripts/docker_upgrade_watcher.py /usr/local/bin/docker_upgrade_watcher.py
+COPY scripts/docker-upgrade.sh /usr/local/bin/docker-upgrade.sh
+RUN chmod +x /usr/local/bin/docker_upgrade_watcher.py /usr/local/bin/docker-upgrade.sh
+
+ENTRYPOINT ["python3", "/usr/local/bin/docker_upgrade_watcher.py"]

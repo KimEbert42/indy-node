@@ -204,21 +204,43 @@ If you need to revert to the Debian package installation:
 
 ### Automatic Rollback on Upgrade Failure
 
-When an upgrade via `POOL_UPGRADE` with the `image` field is performed, the node automatically:
+**The node itself never runs `docker` and never holds `/var/run/docker.sock`** —
+see `ai/plans/current/20261124-docker-upgrade-option-b-watcher.md` in the
+repo for why. When a `POOL_UPGRADE` with the `image` field reaches its
+scheduled time, the node only logs the event, sends its existing
+notifications, and records a `started` row in its `upgrade_log`. Performing
+the actual swap — and rolling back on failure — is an **external,
+operator-owned** step. Two ways to do that:
+
+- **Manual**: run `scripts/docker-upgrade.sh <target-image>` yourself once
+  you see the notification (or just watch the ledger). This rewrites the
+  compose file's `image:`, pulls, recreates, polls for health, and reverts +
+  rolls back automatically on failure — exactly the "automatic rollback"
+  behavior described below, just triggered by you instead of by the node.
+- **Automated**: run the reference watcher
+  (`scripts/docker_upgrade_watcher.py`, packaged as `Dockerfile.upgrade-watcher`
+  and wired up in `docker-compose.upgrade-watcher.example.yaml`) as your own
+  container. It polls the node's `upgrade_log` and invokes the same
+  `scripts/docker-upgrade.sh` automatically the moment a Docker upgrade is
+  scheduled, without you needing to watch for it.
+
+Either way, `scripts/docker-upgrade.sh` does the following:
 
 1. **Saves the current image** before pulling the new one (tagged as `indy-node-rollback`).
-2. **Pulls the new image** and recreates the container.
+2. **Rewrites the compose file's `image:`** to the target, then **pulls** it and recreates the container.
 3. **Performs a health check** by polling `docker inspect` for container state `running`.
-4. **If the health check fails** within the timeout (default 30s), the node automatically:
+4. **If the health check fails** within the timeout (default 30s):
    - Re-tags the rollback image to the original image reference.
+   - Reverts the compose file's `image:` back to the original reference.
    - Restarts the container with `docker compose up -d --force-recreate`.
-   - Logs the rollback as a failed upgrade.
 5. **If the rollback also fails**, a critical error is logged for manual intervention.
 
 The rollback image tag (`indy-node-rollback`) persists locally on the host. To manually trigger a rollback to the previously saved image:
 
 ```bash
 docker tag indy-node-rollback ghcr.io/hyperledger/indy-node:latest
+# scripts/docker-upgrade.sh also reverts docker-compose.yaml's `image:` line -
+# if doing this by hand, edit it back to the original reference first.
 docker compose -f /opt/indy-node/docker-compose.yaml up -d --force-recreate indy-node
 ```
 
@@ -226,23 +248,31 @@ docker compose -f /opt/indy-node/docker-compose.yaml up -d --force-recreate indy
 
 ## Upgrading
 
-Once migrated, upgrades are handled via `POOL_UPGRADE` with the `image` field. The node automatically:
+Once migrated, upgrades are scheduled via `POOL_UPGRADE` with the `image`
+field, same as before. What's different: the node only schedules and
+notifies — it does not touch Docker itself. You (or your own watcher; see
+above) run:
 
-1. Verifies Docker daemon availability.
-2. Saves the current image for rollback.
-3. Pulls the new Docker image.
-4. Restarts the container with `docker compose up -d --force-recreate`.
-5. Polls the container state until it reaches `running`.
-6. On health check failure, automatically rolls back to the previous image.
+```bash
+scripts/docker-upgrade.sh <target-image>
+```
 
-The underlying operations are equivalent to:
+which is equivalent to:
 
 ```bash
 docker info
 docker tag $(docker inspect --format '{{.Image}}' indy-node) indy-node-rollback
+# rewrite docker-compose.yaml's `image:` line for the indy-node service to <target-image>
 docker compose pull indy-node
 docker compose up -d --force-recreate indy-node
 # Health check: poll docker inspect --format '{{.State.Status}}' indy-node for "running"
+# On failure: re-tag indy-node-rollback back to the original image, revert
+# the compose file's `image:` line, and `up -d --force-recreate` again.
 ```
+
+The node verifies on its own next restart whether the swap landed the
+expected image, by comparing its own baked-in `INDY_NODE_IMAGE_REF` against
+the upgrade txn's `image` field — no `docker inspect` call from inside the
+node needed.
 
 This replaces the old `apt-get upgrade` / `dpkg -i` process.

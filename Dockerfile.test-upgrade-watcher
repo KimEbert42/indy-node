@@ -1,0 +1,14 @@
+# Test image for scripts/docker_upgrade_watcher.py - adds pytest on top of
+# the same base/tools Dockerfile.upgrade-watcher ships, without adding test
+# tooling to the production watcher image itself. See
+# scripts/test_docker_upgrade_watcher.py for how to run it.
+FROM docker:27-cli
+
+RUN apk add --no-cache bash python3 py3-pip gawk docker-cli-compose && \
+    pip3 install --no-cache-dir --break-system-packages pytest
+
+WORKDIR /app
+COPY scripts/docker_upgrade_watcher.py scripts/docker-upgrade.sh scripts/test_docker_upgrade_watcher.py scripts/
+RUN chmod +x scripts/docker-upgrade.sh
+
+ENTRYPOINT []

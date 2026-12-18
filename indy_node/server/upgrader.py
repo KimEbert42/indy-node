@@ -1,8 +1,5 @@
 import os
-import re
-import subprocess
 import asyncio
-import time
 from datetime import datetime
 from functools import partial
 from typing import Optional, Callable, Dict
@@ -23,49 +20,14 @@ from indy_common.version import src_version_cls
 from indy_node.server.upgrade_log import UpgradeLogData, UpgradeLog
 logger = getlogger()
 
-_ROLLBACK_TAG = "indy-node-rollback"
-_COMPOSE_SERVICE = "indy-node"
-
-
-def _set_compose_service_image(compose_dir, image, service=_COMPOSE_SERVICE):
-    """
-    Rewrite the `image:` value of `service` in compose_dir's docker-compose
-    file in place. `docker compose up` resolves the image strictly from what
-    the compose file says, so pull/up-ing the right image - and rolling
-    back to the prior one - both require this file to actually be updated;
-    re-tagging an image under its old name on its own has no effect on what
-    compose will run.
-    """
-    for name in ("docker-compose.yaml", "docker-compose.yml"):
-        compose_path = os.path.join(compose_dir, name)
-        if os.path.isfile(compose_path):
-            break
-    else:
-        raise RuntimeError(
-            "No docker-compose.yaml/yml found in {}".format(compose_dir))
-
-    with open(compose_path) as f:
-        content = f.read()
-
-    pattern = re.compile(
-        r'(^[ \t]*{}:[ \t]*\n(?:^[ \t]+.*\n)*?^[ \t]*image:[ \t]*)\S+'.format(
-            re.escape(service)),
-        re.MULTILINE)
-    new_content, count = pattern.subn(
-        lambda m: m.group(1) + image, content, count=1)
-    if count == 0:
-        raise RuntimeError(
-            "Could not find 'image:' for service '{}' in {}".format(
-                service, compose_path))
-
-    with open(compose_path, 'w') as f:
-        f.write(new_content)
-_DOCKER_INFO_TIMEOUT = 10
-_DOCKER_INSPECT_TIMEOUT = 10
-_DOCKER_PULL_TIMEOUT = 120
-_DOCKER_UP_TIMEOUT = 120
-_DOCKER_HEALTH_POLL_INTERVAL = 2
-_DOCKER_HEALTH_TIMEOUT = 30
+# Set by `ENV INDY_NODE_IMAGE_REF` in the production Dockerfile, baked in at
+# build time from the same tag CI is about to push. Lets a running node
+# answer "what image am I" without ever touching docker.sock itself - see
+# ai/plans/current/20261124-docker-upgrade-option-b-watcher.md. The actual
+# image swap is performed by an external, operator-owned watcher
+# (scripts/docker_upgrade_watcher.py) or a manual run of
+# scripts/docker-upgrade.sh; Upgrader only schedules and verifies.
+_IMAGE_REF_ENV_VAR = "INDY_NODE_IMAGE_REF"
 
 
 class Upgrader(NodeMaintainer):
@@ -271,127 +233,24 @@ class Upgrader(NodeMaintainer):
                 )
         return False
 
-    def _wait_for_container_healthy(self, timeout=None):
-        if timeout is None:
-            timeout = _DOCKER_HEALTH_TIMEOUT
-        deadline = time.time() + timeout
-        last_error = None
-        while time.time() < deadline:
-            try:
-                result = subprocess.run(
-                    ["docker", "inspect", "--format", "{{.State.Status}}",
-                     self.config.UPGRADE_ENTRY],
-                    capture_output=True, text=True, timeout=_DOCKER_INSPECT_TIMEOUT
-                )
-                if result.returncode == 0:
-                    status = result.stdout.strip()
-                    if status == "running":
-                        logger.info("Container {} is running".format(self.config.UPGRADE_ENTRY))
-                        return True
-                    elif status in ("created", "restarting"):
-                        time.sleep(_DOCKER_HEALTH_POLL_INTERVAL)
-                        continue
-                    else:
-                        raise RuntimeError(
-                            "Container {} is in unexpected state: {}".format(
-                                self.config.UPGRADE_ENTRY, status))
-                else:
-                    last_error = result.stderr.strip()
-                    time.sleep(_DOCKER_HEALTH_POLL_INTERVAL)
-            except Exception as exc:
-                last_error = str(exc)
-                time.sleep(_DOCKER_HEALTH_POLL_INTERVAL)
-        raise RuntimeError(
-            "Container {} did not reach running state within {}s. Last error: {}".format(
-                self.config.UPGRADE_ENTRY, timeout, last_error or "unknown"))
-
-    def _check_docker_available(self):
-        result = subprocess.run(
-            ["docker", "info"],
-            capture_output=True, text=True, timeout=_DOCKER_INFO_TIMEOUT
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                "Docker is not available: {}. "
-                "Ensure Docker Engine is installed and running."
-                .format(result.stderr.strip()))
-
-    def _save_current_image_for_rollback(self):
-        try:
-            inspect = subprocess.run(
-                ["docker", "inspect", "--format", "{{.Config.Image}}\n{{.Image}}",
-                 self.config.UPGRADE_ENTRY],
-                capture_output=True, text=True, timeout=_DOCKER_INSPECT_TIMEOUT
-            )
-            if inspect.returncode == 0:
-                lines = inspect.stdout.strip().split('\n')
-                if len(lines) >= 2:
-                    current_ref = lines[0]
-                    current_digest = lines[1]
-                    tag_result = subprocess.run(
-                        ["docker", "tag", current_digest, _ROLLBACK_TAG],
-                        capture_output=True, text=True, timeout=_DOCKER_INSPECT_TIMEOUT
-                    )
-                    if tag_result.returncode == 0:
-                        logger.info("Saved current image {} (digest {}) as rollback target".format(
-                            current_ref, current_digest[:19]))
-                        return current_ref
-                    else:
-                        logger.info("Could not tag current image for rollback: {}".format(
-                            tag_result.stderr.strip()))
-                else:
-                    logger.info("Could not parse docker inspect output")
-            else:
-                logger.info("Could not inspect container {}: {}".format(
-                    self.config.UPGRADE_ENTRY, inspect.stderr.strip()))
-        except Exception as exc:
-            logger.info("No previous container to save for rollback: {}".format(exc))
-        return None
-
-    def _rollback_upgrade(self, compose_dir, current_ref):
-        logger.info("Attempting rollback to image {}".format(current_ref or _ROLLBACK_TAG))
-        try:
-            subprocess.run(
-                ["docker", "tag", _ROLLBACK_TAG, current_ref],
-                capture_output=True, text=True, timeout=_DOCKER_INSPECT_TIMEOUT
-            )
-            _set_compose_service_image(compose_dir, current_ref)
-            rollback_up = subprocess.run(
-                ["docker", "compose", "--project-directory", compose_dir,
-                 "up", "-d", "--force-recreate", "indy-node"],
-                capture_output=True, text=True, timeout=_DOCKER_UP_TIMEOUT
-            )
-            if rollback_up.returncode == 0:
-                logger.info("Rollback to {} appears successful".format(current_ref))
-                return True
-            else:
-                logger.error("Rollback also failed: {}".format(rollback_up.stderr.strip()))
-                return False
-        except Exception as rollback_ex:
-            logger.error("Rollback failed: {}".format(rollback_ex))
-            return False
-
     def _did_docker_upgrade_succeed(self, ev_data) -> bool:
-        try:
-            result = subprocess.run(
-                ["docker", "inspect", "--format", "{{.Config.Image}}",
-                 self.config.UPGRADE_ENTRY],
-                capture_output=True, text=True, timeout=_DOCKER_INSPECT_TIMEOUT
-            )
-            if result.returncode == 0:
-                running_image = result.stdout.strip()
-                return running_image == ev_data.image_name
-            else:
-                logger.warning(
-                    "{} failed to inspect Docker container: {}"
-                    .format(self, result.stderr.strip())
-                )
-        except Exception as exc:
+        """
+        Docker-based upgrades are executed by an external, operator-owned
+        process (see ai/plans/current/20261124-docker-upgrade-option-b-watcher.md)
+        - this node never runs `docker` itself, so success is determined by
+        comparing the image this *build* was baked with (INDY_NODE_IMAGE_REF,
+        set in the Dockerfile at build time) against the image the upgrade
+        txn asked for, exactly as the non-Docker path compares package
+        versions via `_get_current_pkg_version()`.
+        """
+        running_image = os.environ.get(_IMAGE_REF_ENV_VAR)
+        if not running_image:
             logger.warning(
-                "{} failed to check Docker container status: {}"
-                .format(self, exc)
+                "{} has no {} set; cannot verify whether the Docker upgrade "
+                "to {} succeeded".format(self, _IMAGE_REF_ENV_VAR, ev_data.image_name)
             )
-        return False
+            return False
+        return running_image == ev_data.image_name
 
     def handleUpgradeTxn(self, txn) -> None:
         """
@@ -588,41 +447,19 @@ class Upgrader(NodeMaintainer):
 
     async def _sendUpgradeRequest(self, ev_data, failTimeout):
         if ev_data.image_name:
-            logger.info("Performing Docker upgrade to image {}".format(ev_data.image_name))
-            compose_dir = self.config.COMPOSE_PROJECT_DIR
-            try:
-                self._check_docker_available()
-
-                current_ref = self._save_current_image_for_rollback()
-
-                _set_compose_service_image(compose_dir, ev_data.image_name)
-
-                pull = subprocess.run(
-                    ["docker", "compose", "--project-directory", compose_dir, "pull", "indy-node"],
-                    capture_output=True, text=True, timeout=_DOCKER_PULL_TIMEOUT
-                )
-                if pull.returncode != 0:
-                    raise RuntimeError("docker compose pull failed: {}".format(pull.stderr.strip()))
-                up = subprocess.run(
-                    ["docker", "compose", "--project-directory", compose_dir, "up", "-d", "--force-recreate", "indy-node"],
-                    capture_output=True, text=True, timeout=_DOCKER_UP_TIMEOUT
-                )
-                if up.returncode != 0:
-                    raise RuntimeError("docker compose up failed: {}".format(up.stderr.strip()))
-
-                try:
-                    self._wait_for_container_healthy()
-                except Exception as health_ex:
-                    logger.warning("Health check failed after upgrade: {}".format(health_ex))
-                    if current_ref:
-                        self._rollback_upgrade(compose_dir, current_ref)
-                    raise
-
-            except Exception as ex:
-                logger.warning("Docker upgrade failed: {}".format(ex))
-                self._action_failed(ev_data, reason=str(ex))
-                self._unscheduleAction()
-                return
+            # The swap itself is performed by an external, operator-owned
+            # watcher (or a manual scripts/docker-upgrade.sh run) polling
+            # this node's upgrade_log for the `started` row this
+            # `_actionLog.append_started` call (in `_callUpgradeAgent`, the
+            # caller of this method) just wrote - see
+            # ai/plans/current/20261124-docker-upgrade-option-b-watcher.md.
+            # This node never calls `docker` itself; it only schedules the
+            # failure timeout and later verifies success via
+            # `_did_docker_upgrade_succeed` on its next restart.
+            logger.info(
+                "Docker image {} scheduled for node '{}'; waiting for an "
+                "external process to perform the swap".format(
+                    ev_data.image_name, self.nodeName))
             logger.info("Waiting {} minutes for Docker upgrade to complete".format(failTimeout))
             timesUp = partial(self._declareTimeoutExceeded, ev_data)
             self._schedule(timesUp, self.get_timeout(failTimeout))

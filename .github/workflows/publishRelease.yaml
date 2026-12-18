@@ -84,7 +84,9 @@ jobs:
           tags: |
             ghcr.io/${{ steps.vars.outputs.owner }}/indy-node:${{ needs.extract-version.outputs.version_tag }}
             ghcr.io/${{ steps.vars.outputs.owner }}/indy-node:latest
-          build-args: BASE_IMAGE=ghcr.io/${{ steps.vars.outputs.owner }}/indy-node-base:latest
+          build-args: |
+            BASE_IMAGE=ghcr.io/${{ steps.vars.outputs.owner }}/indy-node-base:latest
+            IMAGE_REF=ghcr.io/${{ steps.vars.outputs.owner }}/indy-node:${{ needs.extract-version.outputs.version_tag }}
 
   create-release:
     name: Create GitHub Release

@@ -133,7 +133,9 @@ jobs:
           tags: |
             ${{ steps.vars.outputs.image_tag }}
             ${{ github.event_name == 'push' && format('ghcr.io/{0}/indy-node:latest', steps.vars.outputs.owner) || '' }}
-          build-args: BASE_IMAGE=${{ needs.build-base.outputs.base_image }}
+          build-args: |
+            BASE_IMAGE=${{ needs.build-base.outputs.base_image }}
+            IMAGE_REF=${{ steps.vars.outputs.image_tag }}
           cache-from: type=gha,scope=pr-${{ github.event.pull_request.number || 'main' }}
           cache-to: type=gha,mode=max,scope=pr-${{ github.event.pull_request.number || 'main' }}
 
